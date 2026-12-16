@@ -48,8 +48,10 @@ python3 -m comfyui_secure_crypto.client genkey
 ### 3. Launch ComfyUI with the Key in Environment
 ```bash
 COMFY_CRYPTO_KEY="<YOUR_BASE64_KEY>" \
-  python3 main.py --listen 127.0.0.1 --port 8188 --disable-metadata
+  python3 main.py --listen 127.0.0.1 --port 8188 --disable-metadata --preview-method none
 ```
+
+> Use both `--disable-metadata` and `--preview-method none` so ComfyUI never writes workflow metadata or streams decoded live latent previews over WebSocket.
 
 ---
 
@@ -123,11 +125,14 @@ COMFY_CRYPTO_KEY="<YOUR_BASE64_KEY>" \
 
 ---
 
-## Security Notes
-- Do **not** connect `SaveImage`, `PreviewImage`, `SaveVideo`, or `VHS_VideoCombine` in encrypted workflows (they write plaintext media to `output/` or `temp/`).
-- Start ComfyUI with `--disable-metadata` as defense-in-depth.
-- Always run remote traffic over HTTPS (e.g. Cloudflare Tunnel or TLS reverse proxy).
-- Never commit `COMFY_CRYPTO_KEY` to git or embed it inside workflow JSON files.
+## Security Notes & Precautions
+See the full checklist and threat model in [SECURITY_GUIDE.md](./SECURITY_GUIDE.md). Key points:
+- **Never** connect `SaveImage`, `PreviewImage`, `SaveVideo`, `VHS_VideoCombine`, `LoadImage`, or plaintext `CLIPTextEncode` in encrypted workflows (they write plaintext media to `output/`/`temp/`/`input/` or expose prompts in `/history`).
+- Always start ComfyUI with `--disable-metadata --preview-method none` to block metadata writes and live KSampler WebSocket previews.
+- Always run remote traffic over HTTPS (e.g. Cloudflare Tunnel or TLS reverse proxy) and keep `clear_remote_history=True` enabled.
+- Never commit `COMFY_CRYPTO_KEY` to git or embed it inside workflow JSON files; rotate keys per remote session.
+- For `EncryptedSaveVideo` (`mp4`/`webm`), ensure `ffmpeg` or `pip install imageio-ffmpeg` is available on the remote ComfyUI server, and pop large encrypted videos promptly to free RAM.
+- **Threat model boundary**: this protects against remote disk scanning, leftover files, metadata/history/log leaks, and transport interception, but cannot defend against a compromised host performing live GPU/RAM memory dumps during inference.
 
 ## Running Tests
 ```bash
