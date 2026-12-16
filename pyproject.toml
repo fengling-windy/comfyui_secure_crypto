@@ -1,0 +1,13 @@
+[project]
+name = "comfyui-secure-crypto"
+version = "0.1.0"
+description = "End-to-end AES-256-GCM prompt and image encryption custom nodes for ComfyUI with zero plaintext disk writes."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+dependencies = [
+    "cryptography>=41.0.0",
+]
+
+[project.scripts]
+comfyui-secure-crypto = "comfyui_secure_crypto.client:_cli"
