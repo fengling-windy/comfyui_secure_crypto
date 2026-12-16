@@ -3,7 +3,7 @@
 End-to-end **AES-256-GCM** encryption custom nodes and Python client for [ComfyUI](https://github.com/comfyanonymous/ComfyUI).
 
 Designed for cloud / remote ComfyUI deployments (e.g. Google Colab, RunPod, remote GPU servers behind Cloudflare Tunnel):
-- **Zero plaintext images on remote disk**: generated images are encoded in RAM with zero metadata, encrypted with AES-256-GCM, and served from an ephemeral in-memory buffer (`memory_only` mode) or written only as `.enc` ciphertext (`encrypted_disk` mode).
+- **Zero plaintext images & videos on remote disk**: generated images and videos (MP4/WebM/GIF) are encoded strictly in RAM with zero metadata (via `io.BytesIO` or `ffmpeg` stdin/stdout pipes), encrypted with AES-256-GCM, and served from an ephemeral in-memory buffer (`memory_only` mode) or written only as `.enc` ciphertext (`encrypted_disk` mode).
 - **Encrypted prompts**: prompts are encrypted locally before hitting `/prompt`, so neither `/prompt`, `/history`, logs, nor PNG metadata ever contain plaintext prompts.
 - **Encrypted reference images (Img2Img / ControlNet)**: reference images are encrypted locally, uploaded to remote RAM via `/secure_crypto/upload`, and decrypted strictly in memory by `EncryptedLoadImage`.
 - **Key isolation**: the 256-bit key is injected via environment variable (`COMFY_CRYPTO_KEY`) and never appears in workflow JSON.
@@ -17,6 +17,8 @@ Designed for cloud / remote ComfyUI deployments (e.g. Google Colab, RunPod, remo
 | `EncryptedCLIPTextEncode` | Decrypts `enc_v1:...` prompt in RAM and encodes with CLIP. |
 | `EncryptedTextDecrypt` | Decrypts `enc_v1:...` text in RAM for downstream string nodes. |
 | `EncryptedSaveImage` | Encodes `IMAGE` tensors in RAM (no metadata), encrypts with AES-256-GCM, stores in RAM (`memory_only`) or `.enc` file (`encrypted_disk`). Never writes plaintext PNG/WebP. |
+| `EncryptedSaveVideo` | Encodes an `IMAGE` frame batch `(N,H,W,C)` into MP4/WebM/GIF strictly in RAM (`ffmpeg` pipe / PIL `BytesIO`, no metadata), encrypts with AES-256-GCM, never writes plaintext video to disk. |
+| `EncryptedSaveVideoObject` | Encrypts ComfyUI's native `VIDEO` object (e.g. from `CreateVideo` / Wan / LTX) directly in RAM (`io.BytesIO`), never writes plaintext video to disk. |
 | `EncryptedLoadImage` | Decrypts an uploaded encrypted reference image from RAM into `(IMAGE, MASK)`. |
 
 ### HTTP Endpoints (registered on ComfyUI server)
@@ -80,6 +82,26 @@ wf["9"] = {
     },
 }
 
+# 2b. Or save encrypted video from IMAGE frames (MP4/WebM/GIF, zero plaintext on remote disk)
+# wf["9"] = {
+#     "class_type": "EncryptedSaveVideo",
+#     "inputs": {
+#         "images": ["8", 0],
+#         "fps": 24.0,
+#         "filename_prefix": "out_vid",
+#         "format": "mp4",
+#         "crf": 18,
+#         "storage_mode": "memory_only",
+#     },
+# }
+# cli.submit_and_download(wf, "outputs/result.mp4", clear_remote_history=True)
+
+# 2c. Or encrypt a ComfyUI native VIDEO object (e.g. from CreateVideo)
+# wf["9"] = {
+#     "class_type": "EncryptedSaveVideoObject",
+#     "inputs": {"video": ["8", 0], "filename_prefix": "out_vid", "format": "mp4", "storage_mode": "memory_only"},
+# }
+
 # 3. Optional: encrypted reference image for img2img
 # ref_id = cli.upload_encrypted_image("ref.png")
 # wf["10"] = {"class_type": "EncryptedLoadImage", "inputs": {"image_id": ref_id}}
@@ -89,17 +111,20 @@ cli.submit_and_download(wf, "outputs/result.png", clear_remote_history=True)
 ```
 
 ### Keep Encrypted Locally & Decrypt Later
-Pass `keep_encrypted_local=True` to `submit_and_download(...)` to save `.png.enc` locally, then decrypt with:
+Pass `keep_encrypted_local=True` to `submit_and_download(...)` to save `.png.enc` / `.mp4.enc` locally, then decrypt with (media type is auto-detected from extension, or pass `--type video`):
 
 ```bash
 COMFY_CRYPTO_KEY="<YOUR_BASE64_KEY>" \
   python3 -m comfyui_secure_crypto.client decrypt outputs/result.png.enc outputs/result.png
+
+COMFY_CRYPTO_KEY="<YOUR_BASE64_KEY>" \
+  python3 -m comfyui_secure_crypto.client decrypt outputs/result.mp4.enc outputs/result.mp4
 ```
 
 ---
 
 ## Security Notes
-- Do **not** connect `SaveImage` or `PreviewImage` in encrypted workflows (they write plaintext images to `output/` or `temp/`).
+- Do **not** connect `SaveImage`, `PreviewImage`, `SaveVideo`, or `VHS_VideoCombine` in encrypted workflows (they write plaintext media to `output/` or `temp/`).
 - Start ComfyUI with `--disable-metadata` as defense-in-depth.
 - Always run remote traffic over HTTPS (e.g. Cloudflare Tunnel or TLS reverse proxy).
 - Never commit `COMFY_CRYPTO_KEY` to git or embed it inside workflow JSON files.

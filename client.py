@@ -123,7 +123,8 @@ class SecureComfyClient:
                         saved_paths.append(enc_target)
                         print(f"[OK-ENC] {enc_target.name} ({len(enc_bytes)/1024:.1f}KB, {el:.1f}s)", flush=True)
                     else:
-                        plain_bytes = decrypt_bytes(enc_bytes, self.key, aad=b"image")
+                        aad = item.get("media_type", "image").encode("ascii")
+                        plain_bytes = decrypt_bytes(enc_bytes, self.key, aad=aad)
                         target.write_bytes(plain_bytes)
                         saved_paths.append(target)
                         print(f"[OK-DEC] {target.name} ({len(plain_bytes)/1024:.1f}KB, {el:.1f}s)", flush=True)
@@ -133,15 +134,31 @@ class SecureComfyClient:
             return saved_paths
 
 
+def _infer_media_aad(path: str, media_type: str) -> bytes:
+    if media_type != "auto":
+        return media_type.encode("ascii")
+    lower = path.lower()
+    for ext in (".mp4.enc", ".webm.enc", ".gif.enc", ".mov.enc", ".mkv.enc"):
+        if lower.endswith(ext):
+            return b"video"
+    return b"image"
+
+
 def _cli() -> int:
     parser = argparse.ArgumentParser(description="ComfyUI Secure Crypto CLI")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("genkey", help="Generate a new 256-bit key")
 
-    p_dec = sub.add_parser("decrypt", help="Decrypt a local .enc image file")
+    p_dec = sub.add_parser("decrypt", help="Decrypt a local .enc image or video file")
     p_dec.add_argument("src", help="Encrypted .enc file path")
-    p_dec.add_argument("dst", help="Output plaintext image path")
+    p_dec.add_argument("dst", help="Output plaintext image/video path")
+    p_dec.add_argument(
+        "--type",
+        choices=["auto", "image", "video"],
+        default="auto",
+        help="Media AAD type (default: auto-detected from filename)",
+    )
     p_dec.add_argument("--key-env", default="COMFY_CRYPTO_KEY", help="Env var holding key")
 
     args = parser.parse_args()
@@ -150,9 +167,10 @@ def _cli() -> int:
         return 0
     if args.cmd == "decrypt":
         key = load_key_from_env(args.key_env)
-        plain = decrypt_bytes(pathlib.Path(args.src).read_bytes(), key, aad=b"image")
+        aad = _infer_media_aad(args.src, args.type)
+        plain = decrypt_bytes(pathlib.Path(args.src).read_bytes(), key, aad=aad)
         pathlib.Path(args.dst).write_bytes(plain)
-        print(f"Decrypted -> {args.dst} ({len(plain)} bytes)")
+        print(f"Decrypted ({aad.decode()}) -> {args.dst} ({len(plain)} bytes)")
         return 0
     return 1
 

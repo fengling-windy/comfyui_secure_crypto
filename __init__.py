@@ -9,6 +9,8 @@ Guarantees:
 import hashlib
 import io
 import os
+import shutil
+import subprocess
 import threading
 import time
 import uuid
@@ -27,6 +29,78 @@ def _cleanup_expired_locked(store: dict[str, dict]) -> None:
     expired = [k for k, v in store.items() if v["expires_at"] <= now]
     for k in expired:
         store.pop(k, None)
+
+
+def _find_ffmpeg() -> str:
+    exe = shutil.which("ffmpeg")
+    if exe:
+        return exe
+    try:
+        import imageio_ffmpeg
+
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        pass
+    raise RuntimeError(
+        "ffmpeg not found. Install ffmpeg or `pip install imageio-ffmpeg` on the ComfyUI server."
+    )
+
+
+def _store_encrypted_output(
+    enc_bytes: bytes,
+    *,
+    filename_prefix: str,
+    idx: int,
+    ext: str,
+    media_type: str,
+    storage_mode: str,
+    ttl_seconds: int,
+    extra: dict | None = None,
+) -> dict:
+    sha256_enc = hashlib.sha256(enc_bytes).hexdigest()
+    file_id = uuid.uuid4().hex
+    safe_prefix = os.path.basename(filename_prefix) or f"enc_{media_type}"
+    enc_filename = f"{safe_prefix}_{idx:03d}_{file_id[:8]}.{ext}.enc"
+
+    if storage_mode == "encrypted_disk":
+        import folder_paths
+
+        out_dir = folder_paths.get_output_directory()
+        os.makedirs(out_dir, exist_ok=True)
+        disk_path = os.path.join(out_dir, enc_filename)
+        with open(disk_path, "wb") as f:
+            f.write(enc_bytes)
+        with _STORE_LOCK:
+            _cleanup_expired_locked(_RAM_OUTPUTS)
+            _RAM_OUTPUTS[file_id] = {
+                "data": None,
+                "disk_path": disk_path,
+                "filename": enc_filename,
+                "expires_at": time.time() + ttl_seconds,
+            }
+    else:
+        # memory_only: ZERO disk writes (not even ciphertext!)
+        with _STORE_LOCK:
+            _cleanup_expired_locked(_RAM_OUTPUTS)
+            _RAM_OUTPUTS[file_id] = {
+                "data": enc_bytes,
+                "disk_path": None,
+                "filename": enc_filename,
+                "expires_at": time.time() + ttl_seconds,
+            }
+
+    info = {
+        "id": file_id,
+        "filename": enc_filename,
+        "format": ext,
+        "media_type": media_type,
+        "storage_mode": storage_mode,
+        "size_bytes": len(enc_bytes),
+        "sha256": sha256_enc,
+    }
+    if extra:
+        info.update(extra)
+    return info
 
 
 class EncryptedCLIPTextEncode:
@@ -140,52 +214,241 @@ class EncryptedSaveImage:
             buf.close()
 
             enc_bytes = encrypt_bytes(raw_bytes, key, aad=b"image")
-            sha256_enc = hashlib.sha256(enc_bytes).hexdigest()
-            file_id = uuid.uuid4().hex
-            safe_prefix = os.path.basename(filename_prefix) or "enc_out"
-            enc_filename = f"{safe_prefix}_{idx:03d}_{file_id[:8]}.{ext}.enc"
-
-            disk_path = None
-            if storage_mode == "encrypted_disk":
-                import folder_paths
-
-                out_dir = folder_paths.get_output_directory()
-                os.makedirs(out_dir, exist_ok=True)
-                disk_path = os.path.join(out_dir, enc_filename)
-                with open(disk_path, "wb") as f:
-                    f.write(enc_bytes)
-                with _STORE_LOCK:
-                    _cleanup_expired_locked(_RAM_OUTPUTS)
-                    _RAM_OUTPUTS[file_id] = {
-                        "data": None,
-                        "disk_path": disk_path,
-                        "filename": enc_filename,
-                        "expires_at": time.time() + ttl_seconds,
-                    }
-            else:
-                # memory_only: ZERO disk writes (not even ciphertext!)
-                with _STORE_LOCK:
-                    _cleanup_expired_locked(_RAM_OUTPUTS)
-                    _RAM_OUTPUTS[file_id] = {
-                        "data": enc_bytes,
-                        "disk_path": None,
-                        "filename": enc_filename,
-                        "expires_at": time.time() + ttl_seconds,
-                    }
-
             results.append(
-                {
-                    "id": file_id,
-                    "filename": enc_filename,
-                    "format": ext,
-                    "storage_mode": storage_mode,
-                    "size_bytes": len(enc_bytes),
-                    "sha256": sha256_enc,
-                }
+                _store_encrypted_output(
+                    enc_bytes,
+                    filename_prefix=filename_prefix,
+                    idx=idx,
+                    ext=ext,
+                    media_type="image",
+                    storage_mode=storage_mode,
+                    ttl_seconds=ttl_seconds,
+                )
             )
 
         # Intentionally do NOT return "images" key so ComfyUI never tries to preview/cache plaintext.
         return {"ui": {"encrypted_files": results}}
+
+
+class EncryptedSaveVideo:
+    """Encodes an IMAGE frame batch into MP4/WebM/GIF strictly in RAM (ffmpeg pipe or PIL BytesIO),
+    strips all metadata, encrypts with AES-256-GCM, and never writes plaintext video to disk."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "images": ("IMAGE",),
+                "fps": ("FLOAT", {"default": 24.0, "min": 1.0, "max": 120.0, "step": 0.5}),
+                "filename_prefix": ("STRING", {"default": "enc_vid"}),
+                "format": (["mp4", "webm", "gif"], {"default": "mp4"}),
+                "crf": ("INT", {"default": 18, "min": 0, "max": 51}),
+                "storage_mode": (["memory_only", "encrypted_disk"], {"default": "memory_only"}),
+            },
+            "optional": {
+                "key_env": ("STRING", {"default": "COMFY_CRYPTO_KEY"}),
+                "ttl_seconds": ("INT", {"default": 600, "min": 30, "max": 86400}),
+            },
+        }
+
+    RETURN_TYPES = ()
+    FUNCTION = "save_encrypted_video"
+    OUTPUT_NODE = True
+    CATEGORY = "security/crypto"
+
+    def save_encrypted_video(
+        self,
+        images,
+        fps: float = 24.0,
+        filename_prefix: str = "enc_vid",
+        format: str = "mp4",
+        crf: int = 18,
+        storage_mode: str = "memory_only",
+        key_env: str = "COMFY_CRYPTO_KEY",
+        ttl_seconds: int = 600,
+    ):
+        import numpy as np
+
+        key = load_key_from_env(key_env)
+        frames_np = (255.0 * images.cpu().numpy()).clip(0, 255).astype(np.uint8)
+        if frames_np.ndim != 4 or frames_np.shape[0] == 0:
+            raise ValueError(f"Expected non-empty 4D IMAGE batch (N,H,W,C), got shape {frames_np.shape}")
+
+        # Ensure 3-channel RGB24
+        if frames_np.shape[3] == 4:
+            frames_np = frames_np[:, :, :, :3]
+        elif frames_np.shape[3] == 1:
+            frames_np = np.repeat(frames_np, 3, axis=3)
+
+        num_frames, height, width, _ = frames_np.shape
+
+        if format == "gif":
+            from PIL import Image
+
+            pil_frames = [Image.fromarray(f) for f in frames_np]
+            buf = io.BytesIO()
+            duration_ms = max(10, int(round(1000.0 / max(fps, 1.0))))
+            pil_frames[0].save(
+                buf,
+                format="GIF",
+                save_all=True,
+                append_images=pil_frames[1:],
+                duration=duration_ms,
+                loop=0,
+                optimize=False,
+            )
+            raw_video = buf.getvalue()
+            buf.close()
+        else:
+            ffmpeg = _find_ffmpeg()
+            base_cmd = [
+                ffmpeg,
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "rgb24",
+                "-s",
+                f"{width}x{height}",
+                "-r",
+                f"{fps:g}",
+                "-i",
+                "pipe:0",
+                "-map_metadata",
+                "-1",
+                "-vf",
+                "pad=ceil(iw/2)*2:ceil(ih/2)*2",
+            ]
+            if format == "webm":
+                cmd = base_cmd + [
+                    "-c:v",
+                    "libvpx-vp9",
+                    "-crf",
+                    str(crf),
+                    "-b:v",
+                    "0",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-f",
+                    "webm",
+                    "pipe:1",
+                ]
+            else:
+                # Fragmented MP4 streams cleanly to stdout (pipe:1) with ZERO temp files on disk
+                cmd = base_cmd + [
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "medium",
+                    "-crf",
+                    str(crf),
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-movflags",
+                    "frag_keyframe+empty_moov+default_base_moof",
+                    "-f",
+                    "mp4",
+                    "pipe:1",
+                ]
+
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            raw_video, err = proc.communicate(input=frames_np.tobytes())
+            if proc.returncode != 0 or not raw_video:
+                raise RuntimeError(
+                    f"ffmpeg in-memory encoding failed (rc={proc.returncode}): "
+                    f"{err.decode('utf-8', errors='replace')[:500]}"
+                )
+
+        enc_bytes = encrypt_bytes(raw_video, key, aad=b"video")
+        entry = _store_encrypted_output(
+            enc_bytes,
+            filename_prefix=filename_prefix,
+            idx=0,
+            ext=format,
+            media_type="video",
+            storage_mode=storage_mode,
+            ttl_seconds=ttl_seconds,
+            extra={"frames": int(num_frames), "fps": float(fps)},
+        )
+        return {"ui": {"encrypted_files": [entry]}}
+
+
+class EncryptedSaveVideoObject:
+    """Encrypts ComfyUI's native VIDEO object directly in RAM (io.BytesIO) without touching disk."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "video": ("VIDEO",),
+                "filename_prefix": ("STRING", {"default": "enc_vid"}),
+                "format": (["mp4", "webm", "auto"], {"default": "mp4"}),
+                "storage_mode": (["memory_only", "encrypted_disk"], {"default": "memory_only"}),
+            },
+            "optional": {
+                "key_env": ("STRING", {"default": "COMFY_CRYPTO_KEY"}),
+                "ttl_seconds": ("INT", {"default": 600, "min": 30, "max": 86400}),
+            },
+        }
+
+    RETURN_TYPES = ()
+    FUNCTION = "save_encrypted_video_object"
+    OUTPUT_NODE = True
+    CATEGORY = "security/crypto"
+
+    def save_encrypted_video_object(
+        self,
+        video,
+        filename_prefix: str = "enc_vid",
+        format: str = "mp4",
+        storage_mode: str = "memory_only",
+        key_env: str = "COMFY_CRYPTO_KEY",
+        ttl_seconds: int = 600,
+    ):
+        key = load_key_from_env(key_env)
+        buf = io.BytesIO()
+
+        # ComfyUI native VideoInput exposes save_to(BytesIO, format=..., metadata=None)
+        if hasattr(video, "save_to"):
+            try:
+                video.save_to(buf, format=format, metadata=None)
+            except TypeError:
+                video.save_to(buf)
+            raw_video = buf.getvalue()
+        elif hasattr(video, "get_stream_source"):
+            src = video.get_stream_source()
+            if isinstance(src, io.BytesIO):
+                raw_video = src.getvalue()
+            elif hasattr(src, "read"):
+                raw_video = src.read()
+            else:
+                raise TypeError(f"Unsupported video stream source: {type(src)}")
+        else:
+            raise TypeError(f"Unsupported VIDEO object type: {type(video)}")
+        buf.close()
+
+        if not raw_video:
+            raise RuntimeError("Serialized VIDEO buffer is empty.")
+
+        ext = "mp4" if format == "auto" else format
+        enc_bytes = encrypt_bytes(raw_video, key, aad=b"video")
+        entry = _store_encrypted_output(
+            enc_bytes,
+            filename_prefix=filename_prefix,
+            idx=0,
+            ext=ext,
+            media_type="video",
+            storage_mode=storage_mode,
+            ttl_seconds=ttl_seconds,
+        )
+        return {"ui": {"encrypted_files": [entry]}}
 
 
 class EncryptedLoadImage:
@@ -329,6 +592,8 @@ NODE_CLASS_MAPPINGS = {
     "EncryptedCLIPTextEncode": EncryptedCLIPTextEncode,
     "EncryptedTextDecrypt": EncryptedTextDecrypt,
     "EncryptedSaveImage": EncryptedSaveImage,
+    "EncryptedSaveVideo": EncryptedSaveVideo,
+    "EncryptedSaveVideoObject": EncryptedSaveVideoObject,
     "EncryptedLoadImage": EncryptedLoadImage,
 }
 
@@ -336,5 +601,7 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "EncryptedCLIPTextEncode": "Encrypted CLIP Text Encode (AES-256-GCM)",
     "EncryptedTextDecrypt": "Encrypted Text Decrypt (RAM Only)",
     "EncryptedSaveImage": "Encrypted Save Image (No Plaintext Disk)",
+    "EncryptedSaveVideo": "Encrypted Save Video from Frames (No Plaintext Disk)",
+    "EncryptedSaveVideoObject": "Encrypted Save Video Object (No Plaintext Disk)",
     "EncryptedLoadImage": "Encrypted Load Image (RAM Only)",
 }
