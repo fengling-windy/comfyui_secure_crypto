@@ -1,11 +1,17 @@
 import os
 import sys
+import tempfile
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
-from comfyui_secure_crypto import EncryptedSaveVideoObject, _RAM_OUTPUTS
-from comfyui_secure_crypto.client import _infer_media_aad
+from comfyui_secure_crypto import (
+    EncryptedSaveVideoObject,
+    _RAM_OUTPUTS,
+    _is_request_authorized,
+)
+from comfyui_secure_crypto.client import SecureComfyClient, _infer_media_aad
+from comfyui_secure_crypto.colab.start_colab_secure import read_and_unlink_secret
 from comfyui_secure_crypto.crypto_core import (
     decrypt_bytes,
     decrypt_text,
@@ -87,6 +93,33 @@ class TestCryptoCore(unittest.TestCase):
         self.assertEqual(_infer_media_aad("out.gif.enc", "auto"), b"video")
         self.assertEqual(_infer_media_aad("out.png.enc", "auto"), b"image")
         self.assertEqual(_infer_media_aad("raw.bin", "video"), b"video")
+
+    def test_auth_token_middleware_logic(self):
+        # Empty expected token -> auth disabled -> allows requests
+        self.assertTrue(_is_request_authorized({}, expected_token=""))
+        # Configured token -> requires matching X-Comfy-Auth or Authorization: Bearer
+        self.assertFalse(_is_request_authorized({}, expected_token="secret123"))
+        self.assertFalse(_is_request_authorized({"X-Comfy-Auth": "wrong"}, expected_token="secret123"))
+        self.assertTrue(_is_request_authorized({"X-Comfy-Auth": "secret123"}, expected_token="secret123"))
+        self.assertTrue(
+            _is_request_authorized({"Authorization": "Bearer secret123"}, expected_token="secret123")
+        )
+
+    def test_client_auth_header_injection(self):
+        os.environ["COMFY_AUTH_TOKEN"] = "tok-abc-123"
+        try:
+            cli = SecureComfyClient("https://example.trycloudflare.com")
+            self.assertEqual(cli.headers.get("X-Comfy-Auth"), "tok-abc-123")
+        finally:
+            os.environ.pop("COMFY_AUTH_TOKEN", None)
+
+    def test_colab_read_and_unlink_secret(self):
+        with tempfile.NamedTemporaryFile("w", delete=False) as tf:
+            tf.write("ephemeral-secret-value\n")
+            path = tf.name
+        val = read_and_unlink_secret(path, "NON_EXISTENT_ENV_VAR", required=True)
+        self.assertEqual(val, "ephemeral-secret-value")
+        self.assertFalse(os.path.exists(path))
 
 
 if __name__ == "__main__":

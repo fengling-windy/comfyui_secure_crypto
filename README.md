@@ -6,7 +6,8 @@ Designed for cloud / remote ComfyUI deployments (e.g. Google Colab, RunPod, remo
 - **Zero plaintext images & videos on remote disk**: generated images and videos (MP4/WebM/GIF) are encoded strictly in RAM with zero metadata (via `io.BytesIO` or `ffmpeg` stdin/stdout pipes), encrypted with AES-256-GCM, and served from an ephemeral in-memory buffer (`memory_only` mode) or written only as `.enc` ciphertext (`encrypted_disk` mode).
 - **Encrypted prompts**: prompts are encrypted locally before hitting `/prompt`, so neither `/prompt`, `/history`, logs, nor PNG metadata ever contain plaintext prompts.
 - **Encrypted reference images (Img2Img / ControlNet)**: reference images are encrypted locally, uploaded to remote RAM via `/secure_crypto/upload`, and decrypted strictly in memory by `EncryptedLoadImage`.
-- **Key isolation**: the 256-bit key is injected via environment variable (`COMFY_CRYPTO_KEY`) and never appears in workflow JSON.
+- **Key isolation & API access protection**: the 256-bit key (`COMFY_CRYPTO_KEY`) and optional HTTP access token (`COMFY_AUTH_TOKEN`) are injected via environment variables or RAM tmpfs (`/dev/shm`), never embedded in workflow JSON. Setting `COMFY_AUTH_TOKEN` protects the entire ComfyUI API (essential when exposing via public `trycloudflare.com` tunnels).
+- **Turnkey Google Colab hardening**: includes [colab/start_colab_secure.py](./colab/start_colab_secure.py) and a complete step-by-step manual in [COLAB_GUIDE.md](./COLAB_GUIDE.md) (Colab Secrets, `/dev/shm` RAM-only dirs, SSH tunnel vs Cloudflare Tunnel, and encrypted-only Google Drive vaults).
 
 ---
 
@@ -40,24 +41,31 @@ git clone https://github.com/fengling-windy/comfyui_secure_crypto.git
 pip install -r comfyui_secure_crypto/requirements.txt
 ```
 
-### 2. Generate a 256-bit Key
+### 2. Generate a 256-bit Key & Optional API Auth Token
 ```bash
+# Generate both COMFY_CRYPTO_KEY and COMFY_AUTH_TOKEN at once:
+python3 -m comfyui_secure_crypto.client genenv
+
+# Or individually:
 python3 -m comfyui_secure_crypto.client genkey
+python3 -m comfyui_secure_crypto.client gentoken
 ```
 
-### 3. Launch ComfyUI with the Key in Environment
+### 3. Launch ComfyUI with Hardened Settings
 ```bash
 COMFY_CRYPTO_KEY="<YOUR_BASE64_KEY>" \
+COMFY_AUTH_TOKEN="<YOUR_API_TOKEN>" \
   python3 main.py --listen 127.0.0.1 --port 8188 --disable-metadata --preview-method none
 ```
 
+> On **Google Colab**, use the bundled zero-disk launcher `python3 custom_nodes/comfyui_secure_crypto/colab/start_colab_secure.py` — see the complete walkthrough in **[COLAB_GUIDE.md](./COLAB_GUIDE.md)**.
 > Use both `--disable-metadata` and `--preview-method none` so ComfyUI never writes workflow metadata or streams decoded live latent previews over WebSocket.
 
 ---
 
 ## Local Client Usage
 
-Set the same key locally (`export COMFY_CRYPTO_KEY="<YOUR_BASE64_KEY>"`):
+Set the same key (and `COMFY_AUTH_TOKEN` if enabled on server) locally, or see the full runnable script in [examples/run_encrypted_example.py](./examples/run_encrypted_example.py):
 
 ```python
 from comfyui_secure_crypto.client import SecureComfyClient
@@ -125,14 +133,20 @@ COMFY_CRYPTO_KEY="<YOUR_BASE64_KEY>" \
 
 ---
 
-## Security Notes & Precautions
-See the full checklist and threat model in [SECURITY_GUIDE.md](./SECURITY_GUIDE.md). Key points:
+## Documentation & Security Notes
+* **[COLAB_GUIDE.md](./COLAB_GUIDE.md)** — Google Colab 全流程加密部署与操作指南（Notebook Secrets / SSH `/dev/shm` 无盘注入 / Drive 密文库 / 排查手册）
+* **[SECURITY_GUIDE.md](./SECURITY_GUIDE.md)** — 安全注意事项、零明文检查清单与安全边界（Threat Model）
+* **[colab/start_colab_secure.py](./colab/start_colab_secure.py)** — Colab 加固启动脚本（`/dev/shm` 内存盘挂载 + 密钥读后即删 + 健康自检）
+* **[examples/run_encrypted_example.py](./examples/run_encrypted_example.py)** — 文生图 / 图生图 / 视频本地加密调用完整模板
+
+Key precautions:
 - **Never** connect `SaveImage`, `PreviewImage`, `SaveVideo`, `VHS_VideoCombine`, `LoadImage`, or plaintext `CLIPTextEncode` in encrypted workflows (they write plaintext media to `output/`/`temp/`/`input/` or expose prompts in `/history`).
 - Always start ComfyUI with `--disable-metadata --preview-method none` to block metadata writes and live KSampler WebSocket previews.
-- Always run remote traffic over HTTPS (e.g. Cloudflare Tunnel or TLS reverse proxy) and keep `clear_remote_history=True` enabled.
-- Never commit `COMFY_CRYPTO_KEY` to git or embed it inside workflow JSON files; rotate keys per remote session.
+- Set `COMFY_AUTH_TOKEN` whenever exposing ComfyUI over a public tunnel (e.g. `trycloudflare.com`), or use SSH port forwarding (`ssh -N -L 8188:127.0.0.1:8188`).
+- Always run remote traffic over HTTPS and keep `clear_remote_history=True` enabled.
+- Never commit `COMFY_CRYPTO_KEY` or `COMFY_AUTH_TOKEN` to git or embed them inside workflow JSON / `.ipynb` files; rotate keys per remote session.
 - For `EncryptedSaveVideo` (`mp4`/`webm`), ensure `ffmpeg` or `pip install imageio-ffmpeg` is available on the remote ComfyUI server, and pop large encrypted videos promptly to free RAM.
-- **Threat model boundary**: this protects against remote disk scanning, leftover files, metadata/history/log leaks, and transport interception, but cannot defend against a compromised host performing live GPU/RAM memory dumps during inference.
+- **Threat model boundary**: this protects against remote disk scanning, leftover files, metadata/history/log leaks, unauthorized tunnel access, and transport interception, but cannot defend against a compromised host performing live GPU/RAM memory dumps during inference.
 
 ## Running Tests
 ```bash

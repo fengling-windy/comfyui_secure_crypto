@@ -2,7 +2,9 @@
 
 import argparse
 import json
+import os
 import pathlib
+import secrets
 import sys
 import time
 import urllib.request
@@ -18,7 +20,14 @@ from .crypto_core import (
 
 
 class SecureComfyClient:
-    def __init__(self, server: str, key: str | bytes | None = None, key_env: str = "COMFY_CRYPTO_KEY"):
+    def __init__(
+        self,
+        server: str,
+        key: str | bytes | None = None,
+        key_env: str = "COMFY_CRYPTO_KEY",
+        auth_token: str | None = None,
+        auth_env: str = "COMFY_AUTH_TOKEN",
+    ):
         self.server = server.rstrip("/")
         if key is None:
             self.key = load_key_from_env(key_env)
@@ -27,6 +36,14 @@ class SecureComfyClient:
         else:
             self.key = parse_key(key)
         self.headers = {"User-Agent": "Mozilla/5.0"}
+        tok = auth_token if auth_token is not None else os.environ.get(auth_env, "").strip()
+        if tok:
+            self.headers["X-Comfy-Auth"] = tok
+
+    def health(self) -> dict:
+        req = urllib.request.Request(f"{self.server}/secure_crypto/health", headers=self.headers)
+        with urllib.request.urlopen(req, timeout=20) as r:
+            return json.loads(r.read().decode())
 
     def encrypt_prompt(self, prompt: str) -> str:
         return encrypt_text(prompt, self.key, aad=b"prompt")
@@ -148,7 +165,9 @@ def _cli() -> int:
     parser = argparse.ArgumentParser(description="ComfyUI Secure Crypto CLI")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    sub.add_parser("genkey", help="Generate a new 256-bit key")
+    sub.add_parser("genkey", help="Generate a new 256-bit AES encryption key")
+    sub.add_parser("gentoken", help="Generate a random API access token (for COMFY_AUTH_TOKEN)")
+    sub.add_parser("genenv", help="Generate both COMFY_CRYPTO_KEY and COMFY_AUTH_TOKEN as shell exports")
 
     p_dec = sub.add_parser("decrypt", help="Decrypt a local .enc image or video file")
     p_dec.add_argument("src", help="Encrypted .enc file path")
@@ -164,6 +183,13 @@ def _cli() -> int:
     args = parser.parse_args()
     if args.cmd == "genkey":
         print(generate_key())
+        return 0
+    if args.cmd == "gentoken":
+        print(secrets.token_urlsafe(32))
+        return 0
+    if args.cmd == "genenv":
+        print(f'export COMFY_CRYPTO_KEY="{generate_key()}"')
+        print(f'export COMFY_AUTH_TOKEN="{secrets.token_urlsafe(32)}"')
         return 0
     if args.cmd == "decrypt":
         key = load_key_from_env(args.key_env)

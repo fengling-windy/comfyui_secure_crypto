@@ -20,21 +20,27 @@
 
 ## 2. 远程 ComfyUI 推荐启动参数
 
-启动远程 ComfyUI 时，务必同时开启以下 3 项防护：
+启动远程 ComfyUI 时，务必同时开启以下防护（在 Google Colab 上可直接运行 `colab/start_colab_secure.py`，详见 [COLAB_GUIDE.md](./COLAB_GUIDE.md)）：
 
 ```bash
 COMFY_CRYPTO_KEY="<你的256位Base64密钥>" \
+COMFY_AUTH_TOKEN="<你的API访问令牌>" \
   python3 main.py \
     --listen 127.0.0.1 \
     --port 8188 \
     --disable-metadata \
-    --preview-method none
+    --preview-method none \
+    --input-directory /dev/shm/comfy_in \
+    --output-directory /dev/shm/comfy_out \
+    --temp-directory /dev/shm/comfy_temp
 ```
 
-* **`COMFY_CRYPTO_KEY` 通过环境变量注入**：不要把密钥写进工作流 JSON、启动脚本文件或 Git 仓库。
+* **`COMFY_CRYPTO_KEY` 通过环境变量或 `/dev/shm` 注入**：不要把密钥写进工作流 JSON、`.ipynb`、启动脚本文件或 Git 仓库。
+* **`COMFY_AUTH_TOKEN` 保护公网隧道**：配置后，插件会在 ComfyUI 注册全局 `aiohttp` 鉴权中间件，要求所有 HTTP 请求携带 `X-Comfy-Auth: <token>` 或 `Authorization: Bearer <token>`，未授权访问直接返回 `401 Unauthorized`（防止 `trycloudflare.com` 链接被扫到后遭盗刷 GPU 或探测 `/history`）。
+* **`--input/output/temp-directory` 挂载到 `/dev/shm`**：即使有第三方节点尝试写临时文件，也只会留在易失内存盘中，绝不写入云端持久化磁盘。
 * **`--disable-metadata`**：纵深防御，全局禁止 ComfyUI 向输出媒体写入 prompt/workflow 元数据。
 * **`--preview-method none`**：**非常重要！** 关闭采样过程中的实时 Latent 预览，防止 KSampler 在推理期间通过 WebSocket 向外推送解码后的中间预览帧。
-* **`--listen 127.0.0.1`**：仅监听本机回环地址，对外仅通过 HTTPS 隧道（如 Cloudflare Tunnel）或受控反代暴露。
+* **`--listen 127.0.0.1`**：仅监听本机回环地址，对外仅通过 SSH 端口转发或受 `COMFY_AUTH_TOKEN` 保护的 HTTPS 隧道暴露。
 
 ---
 

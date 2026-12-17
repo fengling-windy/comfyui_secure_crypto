@@ -7,6 +7,7 @@ Guarantees:
 """
 
 import hashlib
+import hmac
 import io
 import os
 import shutil
@@ -506,6 +507,36 @@ class EncryptedLoadImage:
         return (image_tensor, mask_tensor.unsqueeze(0))
 
 
+def _extract_auth_token(headers) -> str:
+    """Extract bearer or X-Comfy-Auth token from HTTP headers (case-insensitive)."""
+    if not headers:
+        return ""
+    for k, v in headers.items():
+        kl = k.lower()
+        if kl == "x-comfy-auth":
+            return str(v).strip()
+        if kl == "authorization":
+            sv = str(v).strip()
+            if sv.lower().startswith("bearer "):
+                return sv[7:].strip()
+    return ""
+
+
+def _is_request_authorized(headers, expected_token: str | None = None) -> bool:
+    """Check request headers against COMFY_AUTH_TOKEN using constant-time comparison."""
+    token = (
+        expected_token
+        if expected_token is not None
+        else os.environ.get("COMFY_AUTH_TOKEN", "").strip()
+    )
+    if not token:
+        return True
+    provided = _extract_auth_token(headers)
+    if not provided:
+        return False
+    return hmac.compare_digest(provided, token)
+
+
 def _register_routes() -> None:
     try:
         from aiohttp import web
@@ -515,6 +546,20 @@ def _register_routes() -> None:
 
     if PromptServer.instance is None:
         return
+
+    # Optional API access-token middleware (locks down public trycloudflare.com tunnels)
+    @web.middleware
+    async def _auth_middleware(request, handler):
+        if not _is_request_authorized(request.headers):
+            return web.json_response(
+                {"error": "unauthorized", "detail": "Missing or invalid X-Comfy-Auth token"},
+                status=401,
+            )
+        return await handler(request)
+
+    app = getattr(PromptServer.instance, "app", None)
+    if app is not None and _auth_middleware not in app.middlewares:
+        app.middlewares.insert(0, _auth_middleware)
 
     routes = PromptServer.instance.routes
 
@@ -529,6 +574,7 @@ def _register_routes() -> None:
             {
                 "ok": True,
                 "key_configured": bool(os.environ.get("COMFY_CRYPTO_KEY", "").strip()),
+                "auth_enabled": bool(os.environ.get("COMFY_AUTH_TOKEN", "").strip()),
                 "ram_outputs": out_cnt,
                 "ram_inputs": in_cnt,
             }
